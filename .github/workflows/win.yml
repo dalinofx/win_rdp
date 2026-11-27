@@ -1,5 +1,5 @@
 
-name: Secure Temporary RDP
+name: Virginia Windows RDP
 
 on:
   workflow_dispatch:
@@ -8,12 +8,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: temporary-rdp
+  group: virginia-rdp
   cancel-in-progress: true
 
 jobs:
   secure-rdp:
-    runs-on: windows-latest
+    # This is your Azure VM, NOT a GitHub-hosted runner.
+    runs-on: [self-hosted, Windows, x64, Virginia]
+
     timeout-minutes: 360
 
     env:
@@ -22,41 +24,46 @@ jobs:
 
     steps:
 
-      # --------------------------------------------------
-      # 1. Configure Windows RDP
-      # --------------------------------------------------
+      # ==========================================
+      # 1. Configure Windows Remote Desktop
+      # ==========================================
+
       - name: Configure Secure RDP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          Write-Host "Configuring Remote Desktop..."
+          Write-Host "Configuring Windows RDP..."
 
           # Enable Remote Desktop
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0
+            -Name 'fDenyTSConnections' `
+            -Value 0
 
           # Enable Network Level Authentication
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' -Value 1
+            -Name 'UserAuthentication' `
+            -Value 1
 
           # Require TLS security layer
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'SecurityLayer' -Value 2
+            -Name 'SecurityLayer' `
+            -Value 2
 
-          # Configure RDP service
-          Set-Service -Name TermService -StartupType Automatic
-          Start-Service -Name TermService
+          # Enable RDP service
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
 
-          Write-Host "RDP configured with NLA and TLS."
+          Write-Host "RDP configured."
 
-      # --------------------------------------------------
-      # 2. Create Dedicated RDP User
-      # --------------------------------------------------
-      - name: Create RDP User
+      # ==========================================
+      # 2. Create Temporary RDP User
+      # ==========================================
+
+      - name: Create RDP Account
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
@@ -64,66 +71,76 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret is missing."
+            throw "Missing RDP_PASSWORD GitHub secret."
           }
 
           $securePassword = ConvertTo-SecureString `
             $env:RDP_PASSWORD -AsPlainText -Force
 
-          if (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue) {
-            throw "RDP user already exists."
+          # Remove an old temporary account if present
+          $existing = Get-LocalUser `
+            -Name $env:RDP_USER `
+            -ErrorAction SilentlyContinue
+
+          if ($existing) {
+            Remove-LocalUser -Name $env:RDP_USER
           }
 
+          # Create a standard local user
           New-LocalUser `
             -Name $env:RDP_USER `
             -Password $securePassword `
-            -Description "Temporary RDP access"
+            -Description "Temporary RDP account"
 
-          # Standard user: no administrator privileges
           Add-LocalGroupMember `
             -Group "Remote Desktop Users" `
             -Member $env:RDP_USER
 
-          if (-not (Get-LocalUser -Name $env:RDP_USER)) {
-            throw "RDP user creation failed."
-          }
+          Write-Host "Temporary RDP account created."
 
-          Write-Host "RDP account created successfully."
-
-      # --------------------------------------------------
+      # ==========================================
       # 3. Install Tailscale
-      # --------------------------------------------------
+      # ==========================================
+
       - name: Install Tailscale
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $installer = "$env:TEMP\tailscale-setup.msi"
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          if (-not (Test-Path $ts)) {
 
-          Write-Host "Downloading Tailscale..."
+            $installer = "$env:TEMP\tailscale.msi"
 
-          Invoke-WebRequest -Uri $url -OutFile $installer
+            $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
 
-          $process = Start-Process msiexec.exe `
-            -ArgumentList "/i `"$installer`" /qn /norestart" `
-            -Wait -PassThru
+            Write-Host "Downloading Tailscale..."
 
-          if ($process.ExitCode -notin @(0, 3010)) {
-            throw "Tailscale installation failed: $($process.ExitCode)"
+            Invoke-WebRequest `
+              -Uri $url `
+              -OutFile $installer
+
+            $process = Start-Process msiexec.exe `
+              -ArgumentList "/i `"$installer`" /qn /norestart" `
+              -Wait -PassThru
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed."
+            }
+
+            Remove-Item $installer -Force
           }
 
-          Remove-Item $installer -Force
+          Start-Service Tailscale
 
-          Start-Service -Name Tailscale
+          Write-Host "Tailscale service ready."
 
-          Write-Host "Tailscale installed."
-
-      # --------------------------------------------------
+      # ==========================================
       # 4. Connect to Tailscale
-      # --------------------------------------------------
-      - name: Establish Tailscale Connection
+      # ==========================================
+
+      - name: Connect Tailscale
         shell: pwsh
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
@@ -131,56 +148,62 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
-            throw "TAILSCALE_AUTH_KEY secret is missing."
+            throw "Missing TAILSCALE_AUTH_KEY secret."
           }
 
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          $hostname = "gh-rdp-$env:GITHUB_RUN_ID"
+          $hostname = "virginia-rdp-$env:GITHUB_RUN_ID"
 
           & $ts up `
             "--auth-key=$env:TAILSCALE_AUTH_KEY" `
             "--hostname=$hostname" `
-            "--accept-dns=false"
+            "--accept-dns=false" `
+            --reset
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tailscale connection failed."
           }
 
-          # Wait for Tailscale IP
+          # Wait for Tailscale IPv4
           $tsIP = $null
 
           for ($i = 0; $i -lt 30; $i++) {
-            $tsIP = (& $ts ip -4 | Out-String).Trim()
 
-            if ($tsIP -match '^100\.') {
-              break
+            $result = & $ts ip -4
+
+            if ($LASTEXITCODE -eq 0) {
+              $candidate = ($result | Select-Object -First 1).Trim()
+
+              if ($candidate -match '^100\.') {
+                $tsIP = $candidate
+                break
+              }
             }
 
-            $tsIP = $null
             Start-Sleep -Seconds 3
           }
 
           if (-not $tsIP) {
-            throw "Unable to obtain Tailscale IPv4 address."
+            throw "Tailscale IP assignment failed."
           }
 
           "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-          Write-Host "Tailscale connected successfully."
+          Write-Host "Tailscale connected."
 
-      # --------------------------------------------------
+      # ==========================================
       # 5. Configure Restricted Firewall
-      # --------------------------------------------------
+      # ==========================================
+
       - name: Configure RDP Firewall
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Find Tailscale network adapter
+          # Find Tailscale adapter
           $adapter = Get-NetAdapter |
             Where-Object {
-              $_.Name -match "Tailscale" -or
               $_.InterfaceDescription -match "Tailscale"
             } |
             Select-Object -First 1
@@ -189,17 +212,21 @@ jobs:
             throw "Tailscale network adapter not found."
           }
 
-          Write-Host "Using adapter: $($adapter.Name)"
-
           # Disable standard RDP inbound rules
-          Get-NetFirewallRule -DisplayGroup "Remote Desktop" `
+          Get-NetFirewallRule `
+            -DisplayGroup "Remote Desktop" `
             -ErrorAction SilentlyContinue |
             Disable-NetFirewallRule
 
-          # Allow RDP only through Tailscale
-          New-NetFirewallRule `
-            -DisplayName "RDP-Tailscale-Only" `
+          # Remove previous custom rule
+          Remove-NetFirewallRule `
             -Name "RDP-Tailscale-Only" `
+            -ErrorAction SilentlyContinue
+
+          # Allow RDP only from Tailscale network
+          New-NetFirewallRule `
+            -Name "RDP-Tailscale-Only" `
+            -DisplayName "RDP - Tailscale Only" `
             -Direction Inbound `
             -Protocol TCP `
             -LocalPort 3389 `
@@ -208,88 +235,111 @@ jobs:
             -Action Allow `
             -Profile Any
 
-          Write-Host "Restricted RDP firewall rule created."
+          Write-Host "RDP firewall configured."
 
-      # --------------------------------------------------
+      # ==========================================
       # 6. Verify RDP
-      # --------------------------------------------------
-      - name: Verify RDP Service
+      # ==========================================
+
+      - name: Verify RDP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $listener = Get-NetTCPConnection `
-            -LocalPort 3389 `
-            -State Listen `
-            -ErrorAction SilentlyContinue
+          $listener = $null
 
-          if (-not $listener) {
-            throw "RDP is not listening on port 3389."
+          for ($i = 0; $i -lt 20; $i++) {
+
+            $listener = Get-NetTCPConnection `
+              -LocalPort 3389 `
+              -State Listen `
+              -ErrorAction SilentlyContinue
+
+            if ($listener) {
+              break
+            }
+
+            Start-Sleep -Seconds 3
           }
 
-          Write-Host "RDP listener is active."
+          if (-not $listener) {
+            throw "RDP listener is not active."
+          }
 
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          Write-Host "RDP listener verified."
 
-      # --------------------------------------------------
-      # 7. Display Connection Information
-      # --------------------------------------------------
-      - name: Display RDP Information
+      # ==========================================
+      # 7. Display Connection Details
+      # ==========================================
+
+      - name: Display Connection Information
         shell: pwsh
         run: |
           $summary = @"
-          ## Temporary RDP Session
+          # Virginia RDP Session
 
-          | Setting | Value |
+          | Parameter | Value |
           |---|---|
-          | Address | $env:TAILSCALE_IP |
+          | Location | Azure East US |
+          | Tailscale IP | $env:TAILSCALE_IP |
           | Port | 3389 |
           | Username | RDP |
           | Password | GitHub Secret: RDP_PASSWORD |
+          | Security | NLA + TLS |
           | Connection | Tailscale |
 
-          **Security:** NLA enabled, TLS enabled, restricted firewall.
+          **Status:** RDP is ready.
           "@
 
           $summary >> $env:GITHUB_STEP_SUMMARY
 
-          Write-Host "RDP is ready."
-          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "================================"
+          Write-Host "       VIRGINIA RDP READY"
+          Write-Host "================================"
+          Write-Host "IP: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
+          Write-Host "Password: Check your GitHub Secret"
+          Write-Host "================================"
 
-      # --------------------------------------------------
-      # 8. Maintain Connection
-      # --------------------------------------------------
+      # ==========================================
+      # 8. Keep RDP Active
+      # ==========================================
+
       - name: Maintain RDP Session
         shell: pwsh
         run: |
-          Write-Host "=================================="
-          Write-Host "       RDP SESSION ACTIVE"
-          Write-Host "=================================="
+          Write-Host "Virginia Windows machine is ready."
 
           while ($true) {
-            Write-Host "[$(Get-Date)] RDP session running..."
+            Write-Host "[$(Get-Date)] RDP session active."
             Start-Sleep -Seconds 60
           }
 
-      # --------------------------------------------------
+      # ==========================================
       # 9. Cleanup
-      # --------------------------------------------------
-      - name: Cleanup RDP
+      # ==========================================
+
+      - name: Cleanup Temporary RDP
         if: always()
         shell: pwsh
         run: |
-          Write-Host "Cleaning up temporary RDP access..."
+          Write-Host "Cleaning up temporary access..."
 
-          # Remove custom firewall rule
+          # Remove firewall rule
           Remove-NetFirewallRule `
             -Name "RDP-Tailscale-Only" `
             -ErrorAction SilentlyContinue
 
-          # Remove temporary user
+          # Remove temporary account
           if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
             Remove-LocalUser -Name "RDP"
           }
+
+          # Disable RDP
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' `
+            -Value 1
 
           # Disconnect Tailscale
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
@@ -298,4 +348,4 @@ jobs:
             & $ts down
           }
 
-          Write-Host "Cleanup completed."
+          Write-Host "Temporary RDP access removed."
