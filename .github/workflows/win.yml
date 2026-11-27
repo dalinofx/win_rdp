@@ -1,5 +1,5 @@
 
-name: Virginia Windows RDP
+name: Temporary Windows RDP
 
 on:
   workflow_dispatch:
@@ -8,13 +8,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: virginia-rdp
+  group: temporary-windows-rdp
   cancel-in-progress: true
 
 jobs:
   secure-rdp:
-    # This is your Azure VM, NOT a GitHub-hosted runner.
-    runs-on: [self-hosted, Windows, x64, Virginia]
+    # Free GitHub-hosted Windows runner
+    runs-on: windows-latest
 
     timeout-minutes: 360
 
@@ -25,7 +25,82 @@ jobs:
     steps:
 
       # ==========================================
-      # 1. Configure Windows Remote Desktop
+      # 1. DETECT RUNNER LOCATION
+      # ==========================================
+
+      - name: Detect Runner Location
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "Detecting public IP location..."
+
+          try {
+            $geo = Invoke-RestMethod `
+              -Uri "https://ipapi.co/json/" `
+              -TimeoutSec 20
+
+            $ip = $geo.ip
+            $country = $geo.country_name
+            $region = $geo.region
+            $city = $geo.city
+
+            "RUNNER_IP=$ip" >> $env:GITHUB_ENV
+            "RUNNER_COUNTRY=$country" >> $env:GITHUB_ENV
+            "RUNNER_REGION=$region" >> $env:GITHUB_ENV
+            "RUNNER_CITY=$city" >> $env:GITHUB_ENV
+
+            # Categorize the approximate location
+            $eastCoast = @(
+              "Virginia",
+              "West Virginia",
+              "Maryland",
+              "Delaware",
+              "District of Columbia",
+              "North Carolina",
+              "South Carolina",
+              "Georgia",
+              "Pennsylvania",
+              "New Jersey",
+              "New York",
+              "Massachusetts",
+              "Connecticut",
+              "Rhode Island",
+              "Vermont",
+              "New Hampshire",
+              "Maine",
+              "Florida"
+            )
+
+            if ($country -eq "United States" -and $region -eq "Virginia") {
+              $preference = "Preferred - Virginia"
+            }
+            elseif ($country -eq "United States" -and $region -in $eastCoast) {
+              $preference = "Accepted - US East Coast"
+            }
+            elseif ($country -eq "United States") {
+              $preference = "Accepted - Other US location"
+            }
+            else {
+              $preference = "Outside preferred US locations"
+            }
+
+            "RUNNER_PREFERENCE=$preference" >> $env:GITHUB_ENV
+
+            Write-Host "Public IP: $ip"
+            Write-Host "Country: $country"
+            Write-Host "Region: $region"
+            Write-Host "City: $city"
+            Write-Host "Location: $preference"
+
+          }
+          catch {
+            Write-Warning "Location detection failed: $($_.Exception.Message)"
+            "RUNNER_PREFERENCE=Location unavailable" >> $env:GITHUB_ENV
+          }
+
+      # ==========================================
+      # 2. CONFIGURE RDP
       # ==========================================
 
       - name: Configure Secure RDP
@@ -33,9 +108,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          Write-Host "Configuring Windows RDP..."
+          Write-Host "Enabling Remote Desktop..."
 
-          # Enable Remote Desktop
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
             -Name 'fDenyTSConnections' `
@@ -53,17 +127,16 @@ jobs:
             -Name 'SecurityLayer' `
             -Value 2
 
-          # Enable RDP service
           Set-Service TermService -StartupType Automatic
           Start-Service TermService
 
           Write-Host "RDP configured."
 
       # ==========================================
-      # 2. Create Temporary RDP User
+      # 3. CREATE RDP USER
       # ==========================================
 
-      - name: Create RDP Account
+      - name: Create RDP User
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
@@ -71,22 +144,16 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "Missing RDP_PASSWORD GitHub secret."
+            throw "RDP_PASSWORD secret is missing."
           }
 
           $securePassword = ConvertTo-SecureString `
             $env:RDP_PASSWORD -AsPlainText -Force
 
-          # Remove an old temporary account if present
-          $existing = Get-LocalUser `
-            -Name $env:RDP_USER `
-            -ErrorAction SilentlyContinue
-
-          if ($existing) {
-            Remove-LocalUser -Name $env:RDP_USER
+          if (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue) {
+            throw "Temporary RDP account already exists."
           }
 
-          # Create a standard local user
           New-LocalUser `
             -Name $env:RDP_USER `
             -Password $securePassword `
@@ -96,10 +163,10 @@ jobs:
             -Group "Remote Desktop Users" `
             -Member $env:RDP_USER
 
-          Write-Host "Temporary RDP account created."
+          Write-Host "RDP user created."
 
       # ==========================================
-      # 3. Install Tailscale
+      # 4. INSTALL TAILSCALE
       # ==========================================
 
       - name: Install Tailscale
@@ -107,37 +174,32 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $installer = "$env:TEMP\tailscale.msi"
 
-          if (-not (Test-Path $ts)) {
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
 
-            $installer = "$env:TEMP\tailscale.msi"
+          Write-Host "Downloading Tailscale..."
 
-            $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile $installer
 
-            Write-Host "Downloading Tailscale..."
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /qn /norestart" `
+            -Wait -PassThru
 
-            Invoke-WebRequest `
-              -Uri $url `
-              -OutFile $installer
+          Remove-Item $installer -Force -ErrorAction SilentlyContinue
 
-            $process = Start-Process msiexec.exe `
-              -ArgumentList "/i `"$installer`" /qn /norestart" `
-              -Wait -PassThru
-
-            if ($process.ExitCode -notin @(0, 3010)) {
-              throw "Tailscale installation failed."
-            }
-
-            Remove-Item $installer -Force
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($process.ExitCode)"
           }
 
-          Start-Service Tailscale
+          Start-Service -Name Tailscale
 
-          Write-Host "Tailscale service ready."
+          Write-Host "Tailscale installed."
 
       # ==========================================
-      # 4. Connect to Tailscale
+      # 5. CONNECT TAILSCALE
       # ==========================================
 
       - name: Connect Tailscale
@@ -148,24 +210,22 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
-            throw "Missing TAILSCALE_AUTH_KEY secret."
+            throw "TAILSCALE_AUTH_KEY secret is missing."
           }
 
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          $hostname = "virginia-rdp-$env:GITHUB_RUN_ID"
+          $hostname = "gh-rdp-$env:GITHUB_RUN_ID"
 
           & $ts up `
             "--auth-key=$env:TAILSCALE_AUTH_KEY" `
             "--hostname=$hostname" `
-            "--accept-dns=false" `
-            --reset
+            "--accept-dns=false"
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tailscale connection failed."
           }
 
-          # Wait for Tailscale IPv4
           $tsIP = $null
 
           for ($i = 0; $i -lt 30; $i++) {
@@ -185,15 +245,16 @@ jobs:
           }
 
           if (-not $tsIP) {
-            throw "Tailscale IP assignment failed."
+            throw "Unable to obtain Tailscale IPv4."
           }
 
           "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
           Write-Host "Tailscale connected."
+          Write-Host "VPN IP: $tsIP"
 
       # ==========================================
-      # 5. Configure Restricted Firewall
+      # 6. CONFIGURE FIREWALL
       # ==========================================
 
       - name: Configure RDP Firewall
@@ -201,10 +262,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Find Tailscale adapter
           $adapter = Get-NetAdapter |
             Where-Object {
-              $_.InterfaceDescription -match "Tailscale"
+              $_.InterfaceDescription -match "Tailscale" -or
+              $_.Name -match "Tailscale"
             } |
             Select-Object -First 1
 
@@ -212,18 +273,13 @@ jobs:
             throw "Tailscale network adapter not found."
           }
 
-          # Disable standard RDP inbound rules
+          # Disable default RDP inbound rules
           Get-NetFirewallRule `
             -DisplayGroup "Remote Desktop" `
             -ErrorAction SilentlyContinue |
             Disable-NetFirewallRule
 
-          # Remove previous custom rule
-          Remove-NetFirewallRule `
-            -Name "RDP-Tailscale-Only" `
-            -ErrorAction SilentlyContinue
-
-          # Allow RDP only from Tailscale network
+          # Create a restricted firewall rule
           New-NetFirewallRule `
             -Name "RDP-Tailscale-Only" `
             -DisplayName "RDP - Tailscale Only" `
@@ -238,7 +294,7 @@ jobs:
           Write-Host "RDP firewall configured."
 
       # ==========================================
-      # 6. Verify RDP
+      # 7. VERIFY RDP
       # ==========================================
 
       - name: Verify RDP
@@ -266,71 +322,84 @@ jobs:
             throw "RDP listener is not active."
           }
 
-          Write-Host "RDP listener verified."
+          Write-Host "RDP is listening on port 3389."
 
       # ==========================================
-      # 7. Display Connection Details
+      # 8. DISPLAY CONNECTION INFORMATION
       # ==========================================
 
-      - name: Display Connection Information
+      - name: Display RDP Information
         shell: pwsh
         run: |
           $summary = @"
-          # Virginia RDP Session
+          # Windows RDP Session
 
-          | Parameter | Value |
+          ## Runner Location
+
+          | Setting | Value |
           |---|---|
-          | Location | Azure East US |
+          | Country | $env:RUNNER_COUNTRY |
+          | State / Region | $env:RUNNER_REGION |
+          | City | $env:RUNNER_CITY |
+          | Public IP | $env:RUNNER_IP |
+          | Location Preference | $env:RUNNER_PREFERENCE |
+
+          ## RDP Connection
+
+          | Setting | Value |
+          |---|---|
           | Tailscale IP | $env:TAILSCALE_IP |
           | Port | 3389 |
           | Username | RDP |
           | Password | GitHub Secret: RDP_PASSWORD |
           | Security | NLA + TLS |
-          | Connection | Tailscale |
+          | VPN | Tailscale |
 
-          **Status:** RDP is ready.
+          **Status: READY**
           "@
 
           $summary >> $env:GITHUB_STEP_SUMMARY
 
           Write-Host "================================"
-          Write-Host "       VIRGINIA RDP READY"
+          Write-Host "       RDP SESSION READY"
           Write-Host "================================"
-          Write-Host "IP: $env:TAILSCALE_IP"
+          Write-Host "Location: $env:RUNNER_CITY, $env:RUNNER_REGION"
+          Write-Host "Country: $env:RUNNER_COUNTRY"
+          Write-Host "RDP IP: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: Check your GitHub Secret"
+          Write-Host "Password: GitHub Secret"
           Write-Host "================================"
 
       # ==========================================
-      # 8. Keep RDP Active
+      # 9. MAINTAIN CONNECTION
       # ==========================================
 
       - name: Maintain RDP Session
         shell: pwsh
         run: |
-          Write-Host "Virginia Windows machine is ready."
+          Write-Host "Windows RDP session is active."
 
           while ($true) {
-            Write-Host "[$(Get-Date)] RDP session active."
+            Write-Host "[$(Get-Date)] RDP active."
             Start-Sleep -Seconds 60
           }
 
       # ==========================================
-      # 9. Cleanup
+      # 10. CLEANUP
       # ==========================================
 
-      - name: Cleanup Temporary RDP
-        if: always()
+      - name: Cleanup Temporary Access
+        if: ${{ always() }}
         shell: pwsh
         run: |
-          Write-Host "Cleaning up temporary access..."
+          Write-Host "Starting cleanup..."
 
-          # Remove firewall rule
+          # Remove custom firewall rule
           Remove-NetFirewallRule `
             -Name "RDP-Tailscale-Only" `
             -ErrorAction SilentlyContinue
 
-          # Remove temporary account
+          # Remove temporary RDP account
           if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
             Remove-LocalUser -Name "RDP"
           }
@@ -348,4 +417,4 @@ jobs:
             & $ts down
           }
 
-          Write-Host "Temporary RDP access removed."
+          Write-Host "Cleanup completed."
